@@ -432,6 +432,19 @@ def cmd_add(conn, a) -> None:
                         origin_agent=origin_agent)
     shown = "global · loads in every project" if project == GLOBAL_PROJECT else project
     print(f"+ #{new_id} [{a.type}] {shown}\n  {a.summary}")
+    warning = summary_length_warning(a.summary)
+    if warning:
+        sys.stderr.write(warning + "\n")
+
+
+def summary_length_warning(summary):
+    """Advice (never a rejection) when a summary is longer than the boot pack shows. Long summaries are
+    cut in the boot pack and crowd the minder's budget, so fewer relevant records reach the agent."""
+    n = len((summary or "").strip())
+    if n <= _BOOT_SUMMARY_CAP:
+        return None
+    return (f"engrim: summary is {n} chars; the boot pack shows {_BOOT_SUMMARY_CAP}. "
+            "Keep the headline short and move IDs, numbers and reasoning to -d/--detail.")
 
 
 def _row_line(r, detail: bool) -> str:
@@ -755,12 +768,77 @@ def cmd_assist(conn, a) -> None:
     # Same stable resolution as the status line + log hook, so the minder writes its "in play" marker
     # under the project the bar actually reads - they never disagree about which project this session is.
     project = _payload_project(payload, a.project)
-    emit(_assist_block(conn, project, payload.get("prompt") or "", a.k, a.budget))
+    emit(_assist_block(conn, project, payload.get("prompt") or "", a.k, a.budget,
+                       getattr(a, "cross_project", 0)))
 
 
-def _assist_block(conn, project, prompt, k=5, budget=600) -> str:
+# One minder line never exceeds this. Without a cap, a single essay-length summary ranked first used up
+# the whole budget and the loop stopped, so shorter relevant records behind it were never shown.
+_MINDER_LINE_CAP = 320
+
+
+def _clip(text, cap):
+    return text if len(text) <= cap else text[:cap - 1].rstrip() + "…"
+
+
+def _minder_line(r, label=None):
+    """One minder line: `- [type] summary: detail`, clipped to _MINDER_LINE_CAP."""
+    head = f"- [{r['type']}{' · ' + label if label else ''}] {r['summary']}"
+    detail = (r["detail"] or "").strip().replace("\n", " ")
+    if detail and len(head) + 2 < _MINDER_LINE_CAP:
+        head += ": " + detail[:160]
+    return _clip(head, _MINDER_LINE_CAP)
+
+
+def _project_label(project):
+    return os.path.basename(project.rstrip("/\\")) or project
+
+
+def _cross_project_rows(conn, project, terms, prompt, n, exclude_ids):
+    """Up to `n` strong matches from OTHER projects (not the current one, not the global layer).
+
+    Opt-in (`assist --cross-project N`): a session started in one directory often needs what was
+    recorded in another repo. Stricter than the in-project minder so it doesn't add noise: a record
+    qualifies on word overlap (at least half the prompt's content terms, minimum 3, found in its
+    summary or tags) or, with an embedder, cosine >= _CAPTURED_SIM."""
+    if n <= 0 or not terms:
+        return []
+    scopes = set(_scopes(project))
+    rows = [r for r in conn.execute("SELECT * FROM memories WHERE status = 'active'").fetchall()
+            if r["project"] not in scopes and r["id"] not in exclude_ids]
+    if not rows:
+        return []
+    need = max(3, -(-len(terms) // 2))
+    score = {}
+    for r in rows:
+        words = set(re.findall(r"\w+", ((r["summary"] or "") + " " + (r["tags"] or "")).lower()))
+        hits = sum(1 for t in terms if t in words)
+        if hits >= need:
+            score[r["id"]] = hits / len(terms)
+    try:
+        fn, _name = _resolve_embedder()
+    except Exception:
+        fn = None
+    if fn:
+        ids = [r["id"] for r in rows]
+        vecs = conn.execute(
+            f"SELECT memory_id, vec FROM embedding WHERE memory_id IN ({','.join('?' * len(ids))})",
+            ids).fetchall()
+        if vecs:
+            qv = fn(prompt)
+            for v in vecs:
+                c = _cosine(qv, _blob_vec(v["vec"]))
+                if c >= _CAPTURED_SIM:
+                    score[v["memory_id"]] = max(score.get(v["memory_id"], 0.0), c)
+    byid = {r["id"]: r for r in rows}
+    best = sorted(score, key=lambda i: (score[i], byid[i]["ts"]), reverse=True)[:n]
+    return [byid[i] for i in best]
+
+
+def _assist_block(conn, project, prompt, k=5, budget=600, cross=0) -> str:
     """The minder's text for one prompt - shared by the Claude Code hook (wrapped in hook JSON) and
-    the OpenCode adapter (plain text). Empty string when nothing is worth the tokens."""
+    the OpenCode adapter (plain text). Empty string when nothing is worth the tokens. `cross` adds up
+    to that many strong matches from other projects, labelled with their project."""
     terms = _content_terms(prompt)
     if len(terms) < 2:               # too little signal to be worth any tokens
         return ""
@@ -768,16 +846,28 @@ def _assist_block(conn, project, prompt, k=5, budget=600) -> str:
         rows = _minder_rows(conn, project, " ".join(terms), prompt, k)
     except Exception:
         return ""
+    cross_lines = []
+    if cross:
+        try:
+            extra = _cross_project_rows(conn, project, terms, prompt, cross, {r["id"] for r in rows})
+            cross_lines = [_minder_line(r, _project_label(r["project"])) for r in extra]
+        except Exception:
+            cross_lines = []
+    # Cross-project hits passed a stricter bar than the in-project tail, so they get up to half the
+    # budget reserved; otherwise weak in-project matches ranked first would always crowd them out.
+    reserve = min(sum(len(x) + 1 for x in cross_lines), budget // 2)
     out, used = [], 0
-    for r in rows:
-        line = f"- [{r['type']}] {r['summary']}"
-        detail = (r["detail"] or "").strip().replace("\n", " ")
-        if detail and used + len(line) + 2 < budget:        # a short detail snippet for context
-            line += ": " + detail[:160]
-        if used + len(line) > budget:
-            break
-        out.append(line)
-        used += len(line) + 1
+
+    def fill(lines, limit):
+        nonlocal used
+        for line in lines:
+            if used + len(line) > limit:
+                continue             # a longer line may not fit, but a shorter one after it might
+            out.append(line)
+            used += len(line) + 1
+
+    fill([_minder_line(r) for r in rows], budget - reserve)
+    fill(cross_lines, budget)
     # Mid-session auto-curate backstop: if a real backlog of uncaptured decisions has built up inside a
     # long session, nudge the AGENT - not the user - to promote the durable ones now (the boot directive
     # only fires at the NEXT session). Conservative: gated on a backlog floor so ordinary work doesn't
@@ -1065,7 +1155,7 @@ def _recent_tail(conn, project, scan=_TAIL_SCAN, max_items=_TAIL_MAX_ITEMS, budg
         if not snip or key in seen or _looks_like_narration(snip):
             continue
         seen.add(key)
-        if _is_captured(conn, project, snip):     # already covered by a curated record
+        if _is_captured(conn, project, snip, since=r["ts"]):     # already covered by a curated record
             continue
         if len(snip) > _TAIL_SNIPPET_CAP:
             snip = snip[:_TAIL_SNIPPET_CAP - 1].rstrip() + "…"
@@ -1083,14 +1173,18 @@ def _uncaptured_state_key(conn, project):
     """Fingerprint of everything `_uncaptured_count` reads: the newest logged turn, the newest curated
     record, and how many records are active (so a `supersede` invalidates too). Plus the embed mode,
     since that changes which tier of the captured-check can run."""
+    # The store-wide newest id and active count too: a record written in another project can capture
+    # a decision logged here (see `_capture_evidence_rows`), so it must invalidate this count.
     row = conn.execute(
         "SELECT (SELECT MAX(ts) FROM log WHERE project=?),"
         "       (SELECT MAX(ts) FROM memories WHERE project=? AND status='active'),"
-        "       (SELECT COUNT(*) FROM memories WHERE project=? AND status='active')",
+        "       (SELECT COUNT(*) FROM memories WHERE project=? AND status='active'),"
+        "       (SELECT MAX(id) FROM memories),"
+        "       (SELECT COUNT(*) FROM memories WHERE status='active')",
         (project, project, project)).fetchone()
     mode = os.environ.get("ENGRIM_EMBED", "").strip().lower()
     ack = _meta_get(conn, project, _ACK_KEY) or ""
-    return f"{_CAPTURE_CHECK_VERSION}|{row[0]}|{row[1]}|{row[2]}|{mode}|{ack}"
+    return f"{_CAPTURE_CHECK_VERSION}|{row[0]}|{row[1]}|{row[2]}|{row[3]}|{row[4]}|{mode}|{ack}"
 
 
 def _uncaptured_count(conn, project, scan=_CAPTURE_SCAN, cap=9):
@@ -1129,7 +1223,7 @@ def _uncaptured_count(conn, project, scan=_CAPTURE_SCAN, cap=9):
         if not snip or key in seen or _looks_like_narration(snip):
             continue
         seen.add(key)
-        if _is_captured(conn, project, snip):
+        if _is_captured(conn, project, snip, since=r["ts"]):
             continue
         n += 1
         if n >= cap:
@@ -3487,7 +3581,7 @@ _DECISION_SEM_FLOOR = 0.45
 _CAPTURED_SIM = 0.45
 
 # Both durable capture caches must expire when the evidence policy changes.
-_CAPTURE_CHECK_VERSION = 3
+_CAPTURE_CHECK_VERSION = 4   # 4: records from other projects after the turn count
 
 
 def _capture_candidate_allowed(snippet, summary, detail):
@@ -3584,13 +3678,54 @@ def _semantic_decision_snippet(content, fn, exemplar_vecs, role=None):
     return best_s if best_score >= _DECISION_SEM_FLOOR else None
 
 
-def _max_similarity(conn, project, text, fn):
+def _capture_evidence_rows(conn, project, since=None, with_vec=False):
+    """Active records that may count as the capture of a decision logged under `project`.
+
+    Always the project's own records. With `since` (the log turn's timestamp), also records from ANY
+    other project written at or after that turn: a session started in one directory often runs
+    `engrim add` inside another repo, so the log turn and its record carry different project tags.
+    Without this, review, the status bar and the auto-curate nudge flag decisions that memory already
+    holds. Only records written since the turn's SESSION started qualify (the turn's own time when the
+    session is unknown): an agent's reply text is logged after the tool calls that ran `engrim add`, so
+    the record is usually a little older than the turn. An old record elsewhere is never evidence."""
+    cols = "m.summary, m.detail, m.ts, m.project" + (", e.vec AS vec" if with_vec else "")
+    src = "FROM memories m" + (" JOIN embedding e ON e.memory_id = m.id" if with_vec else "")
+    if since:
+        try:
+            row = conn.execute(
+                "SELECT MIN(l2.ts) FROM log l1 JOIN log l2 ON l2.project = l1.project "
+                "AND l2.session = l1.session WHERE l1.project = ? AND l1.ts = ? "
+                "AND l1.session IS NOT NULL", (project, since)).fetchone()
+            if row and row[0]:
+                since = row[0]
+        except Exception:
+            pass
+    since_dt = _parse_ts(since) if since else None
+    if since_dt is None:
+        return conn.execute(f"SELECT {cols} {src} WHERE m.project = ? AND m.status = 'active'",
+                            (project,)).fetchall()
+    # Prefilter in SQL on the date one day early (stamps mix 'Z' and local offsets), then compare as
+    # instants in Python.
+    lower = (since_dt - _dt.timedelta(days=1)).date().isoformat()
+    rows = conn.execute(
+        f"SELECT {cols} {src} WHERE m.status = 'active' AND (m.project = ? OR m.ts >= ?)",
+        (project, lower)).fetchall()
+    out = []
+    for r in rows:
+        if r["project"] == project:
+            out.append(r)
+            continue
+        rts = _parse_ts(r["ts"])
+        if rts is not None and rts >= since_dt:
+            out.append(r)
+    return out
+
+
+def _max_similarity(conn, project, text, fn, since=None):
     """Best capture-eligible cosine (0.0 if none / no backend). Search has its own similarity path."""
     if not fn:
         return 0.0
-    rows = conn.execute(
-        "SELECT e.vec AS vec, m.summary, m.detail FROM embedding e JOIN memories m ON m.id = e.memory_id "
-        "WHERE m.project = ? AND m.status = 'active'", (project,)).fetchall()
+    rows = _capture_evidence_rows(conn, project, since, with_vec=True)
     rows = [r for r in rows if _capture_candidate_allowed(text, r["summary"], r["detail"])]
     if not rows:
         return 0.0
@@ -3610,18 +3745,25 @@ _SEM_VERDICT_CAP = 96
 
 
 def _curated_state_key(conn, project):
-    """Fingerprint of the CURATED side only - what a captured-verdict actually depends on."""
+    """Fingerprint of the CURATED side only - what a captured-verdict actually depends on. Store-wide
+    as well as per-project, because a record written in another project can be the evidence (see
+    `_capture_evidence_rows`)."""
     row = conn.execute(
-        "SELECT MAX(ts), COUNT(*) FROM memories WHERE project=? AND status='active'",
-        (project,)).fetchone()
-    return f"{_CAPTURE_CHECK_VERSION}|{row[0]}|{row[1]}|{os.environ.get('ENGRIM_EMBED', '').strip().lower()}"
+        "SELECT (SELECT MAX(ts) FROM memories WHERE project=? AND status='active'),"
+        "       (SELECT COUNT(*) FROM memories WHERE project=? AND status='active'),"
+        "       (SELECT MAX(id) FROM memories),"
+        "       (SELECT COUNT(*) FROM memories WHERE status='active')",
+        (project, project)).fetchone()
+    return (f"{_CAPTURE_CHECK_VERSION}|{row[0]}|{row[1]}|{row[2]}|{row[3]}|"
+            f"{os.environ.get('ENGRIM_EMBED', '').strip().lower()}")
 
 
-def _snippet_key(snippet):
-    return hashlib.sha1((snippet or "").lower().encode("utf-8", "replace")).hexdigest()[:16]
+def _snippet_key(snippet, since=None):
+    raw = (snippet or "").lower() + ("|" + since if since else "")
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def _semantic_verdict_get(conn, project, snippet):
+def _semantic_verdict_get(conn, project, snippet, since=None):
     """(verdict, state) - verdict is None on a miss. `state` is handed back so the caller can store
     under the same fingerprint it read, without recomputing it."""
     try:
@@ -3633,7 +3775,7 @@ def _semantic_verdict_get(conn, project, snippet):
         if blob:
             d = json.loads(blob)
             if d.get("k") == state:
-                v = d.get("v", {}).get(_snippet_key(snippet))
+                v = d.get("v", {}).get(_snippet_key(snippet, since))
                 if v is not None:
                     return bool(v), state
     except Exception:
@@ -3641,7 +3783,7 @@ def _semantic_verdict_get(conn, project, snippet):
     return None, state
 
 
-def _semantic_verdict_put(conn, project, snippet, verdict, state):
+def _semantic_verdict_put(conn, project, snippet, verdict, state, since=None):
     if not state:
         return
     try:
@@ -3650,13 +3792,13 @@ def _semantic_verdict_put(conn, project, snippet, verdict, state):
         v = d.get("v", {}) if d.get("k") == state else {}     # curation moved -> start clean
         if len(v) >= _SEM_VERDICT_CAP:
             v = {}                                            # bounded; cheap to refill
-        v[_snippet_key(snippet)] = 1 if verdict else 0
+        v[_snippet_key(snippet, since)] = 1 if verdict else 0
         _meta_set(conn, project, "cap_cache", json.dumps({"k": state, "v": v}))
     except Exception:
         pass                                                  # a read-only db must never break the bar
 
 
-def _is_captured(conn, project, snippet, fn=_UNSET):
+def _is_captured(conn, project, snippet, fn=_UNSET, since=None):
     """THE definition of "this decision is already in curated memory". Every clear-readiness surface
     (status bar, minder nudge, boot tail, `review`) must route through here - they used to each pick
     their own check, and on a host WITH an embedder that split into two different answers: `review`
@@ -3673,32 +3815,37 @@ def _is_captured(conn, project, snippet, fn=_UNSET):
     Tiered on purpose: the lexical pass is free and runs first, so a project that's already clear-safe
     never pays for a model load. Only a snippet that lexical would NAG about escalates to the embedder
     - cost lands exactly where it buys precision. Pass `fn` if you've already resolved an embedder;
-    pass None to force pure-lexical."""
-    if _lexical_overlap_captured(conn, project, snippet) or _record_holds_snippet(conn, project, snippet):
+    pass None to force pure-lexical.
+
+    `since` is the log turn's timestamp. When given, records written in any other project at or after
+    that turn also count as evidence (see `_capture_evidence_rows`)."""
+    rows = _capture_evidence_rows(conn, project, since)
+    if _lexical_overlap_captured(conn, project, snippet, rows) or \
+            _record_holds_snippet(conn, project, snippet, rows):
         return True
     # Consult the verdict cache BEFORE resolving an embedder - resolving is what costs ~1s, so a
     # lookup after it would save nothing.
-    cached, state = _semantic_verdict_get(conn, project, snippet)
+    cached, state = _semantic_verdict_get(conn, project, snippet, since)
     if cached is not None:
         return cached
     if fn is _UNSET:                    # not supplied -> resolve lazily (cached per process)
         fn, _ = _resolve_embedder()
     if not fn:
         return False
-    verdict = _max_similarity(conn, project, snippet, fn) >= _CAPTURED_SIM
-    _semantic_verdict_put(conn, project, snippet, verdict, state)
+    verdict = _max_similarity(conn, project, snippet, fn, since) >= _CAPTURED_SIM
+    _semantic_verdict_put(conn, project, snippet, verdict, state, since)
     return verdict
 
 
-def _lexical_overlap_captured(conn, project, snippet):
+def _lexical_overlap_captured(conn, project, snippet, rows=None):
     """Lexical tier of the captured-check (see `_is_captured`): does any active record share most of
-    the snippet's content words? Conservative on purpose."""
+    the snippet's content words? Conservative on purpose. `rows` defaults to the project's records."""
     toks = set(re.findall(r"[a-z0-9]{4,}", snippet.lower()))
     if not toks:
         return False
-    for r in conn.execute(
-            "SELECT summary, detail FROM memories WHERE project = ? AND status = 'active'",
-            (project,)).fetchall():
+    if rows is None:
+        rows = _capture_evidence_rows(conn, project)
+    for r in rows:
         if not _capture_candidate_allowed(snippet, r["summary"], r["detail"]):
             continue
         rt = set(re.findall(r"[a-z0-9]{4,}", ((r["summary"] or "") + " " + (r["detail"] or "")).lower()))
@@ -3716,7 +3863,7 @@ def _hold_norm(text):
     return " ".join(re.findall(r"[a-z0-9]+", (text or "").casefold()))
 
 
-def _record_holds_snippet(conn, project, snippet):
+def _record_holds_snippet(conn, project, snippet, rows=None):
     """Record-side lexical tier: is the decision already HELD by an active record? The snippet-side
     check above misses a decision quoted inside a wordy turn (most of the turn's words are framing, not
     the record's), so it was re-flagged though memory held it. Matches when the normalized summary (or
@@ -3726,9 +3873,9 @@ def _record_holds_snippet(conn, project, snippet):
     if not toks:
         return False
     contrastive = bool(_HOLD_CONTRAST.search(f" {norm} "))
-    for r in conn.execute(
-            "SELECT summary, detail FROM memories WHERE project = ? AND status = 'active'",
-            (project,)).fetchall():
+    if rows is None:
+        rows = _capture_evidence_rows(conn, project)
+    for r in rows:
         summary, detail = r["summary"] or "", r["detail"] or ""
         if not _capture_candidate_allowed(snippet, summary, detail):
             continue
@@ -3827,7 +3974,7 @@ def cmd_review(conn, a) -> None:
 
     # Shared captured-check - `fn` is passed explicitly (possibly None) so review uses exactly the
     # embedder it resolved above, and the bar's lazy resolution can't diverge from it.
-    uncaptured = [(ts, snip) for ts, snip in candidates if not _is_captured(conn, project, snip, fn)]
+    uncaptured = [(ts, snip) for ts, snip in candidates if not _is_captured(conn, project, snip, fn, since=ts)]
     print(f"  {len(candidates)} decision-signal turn(s) detected; "
           f"{len(candidates) - len(uncaptured)} look captured, {len(uncaptured)} may not be.")
     if not uncaptured:
@@ -4343,6 +4490,9 @@ def build_parser() -> argparse.ArgumentParser:
     pas.add_argument("-k", type=int, default=5, help="max records to inject (default 5)")
     pas.add_argument("-b", "--budget", type=int, default=600,
                      help="char budget for the injected slice (default 600 ≈ ~150 tokens)")
+    pas.add_argument("--cross-project", type=int, default=0, metavar="N",
+                     help="also inject up to N strong matches from other projects, labelled with "
+                          "their project (default 0 = off)")
     pas.set_defaults(func=cmd_assist)
 
     psl = sub.add_parser("statusline", help="one-line ambient engrim status for a host status bar")

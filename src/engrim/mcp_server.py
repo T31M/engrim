@@ -22,7 +22,8 @@ import sys
 
 from engrim import __version__
 from engrim.cli import (
-    TYPES, GLOBAL_PROJECT, ORIGIN_AGENTS, add_memory, find_duplicate, _resolve_project,
+    TYPES, GLOBAL_PROJECT, ORIGIN_AGENTS, add_memory, find_duplicate, summary_length_warning,
+    _resolve_project,
     _minder_rows, _recall_rows, _boot_pack, _scopes, _in_clause,
     _capture_floor, _past_floor, _review_ack, _strip_engrim_echo, _decision_snippet, _looks_like_narration,
     _semantic_decision_snippet, _is_captured, _resolve_embedder,
@@ -231,13 +232,17 @@ def _tool_add(conn, args: dict, client_agent: str | None = None) -> str:
     new_id = add_memory(conn, project=project, type=type_, summary=summary,
                         detail=args.get("detail"), tags=list(tags),
                         origin_agent=origin_agent)
-    return json.dumps({
+    result = {
         "id": new_id,
         "type": type_,
         "project": project,
         "summary": summary,
         "origin_agent": origin_agent,
-    })
+    }
+    warning = summary_length_warning(summary)
+    if warning:
+        result["warning"] = warning.replace("-d/--detail", "'detail'")
+    return json.dumps(result)
 
 
 def _tool_review(conn, args: dict) -> str:
@@ -290,7 +295,7 @@ def _tool_review(conn, args: dict) -> str:
     uncaptured = [
         {"timestamp": ts, "summary": snip}
         for ts, snip in candidates
-        if not _is_captured(conn, project, snip, fn)
+        if not _is_captured(conn, project, snip, fn, since=ts)
     ]
 
     return json.dumps({
