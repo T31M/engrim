@@ -206,6 +206,10 @@ def _csv(val):
 # only ever returns an absolute path or an explicit/env tag), so it can't collide with a real project.
 GLOBAL_PROJECT = "__global__"
 
+# Read-only sentinel for `recall --all`: search every project's records in one ranked list. Like
+# GLOBAL_PROJECT it is never produced by _resolve_project, and nothing is ever written under it.
+ALL_PROJECTS = "__all__"
+
 
 def _global_on():
     return os.environ.get("ENGRIM_NO_GLOBAL", "").strip().lower() not in ("1", "on", "true", "yes")
@@ -214,14 +218,20 @@ def _global_on():
 def _scopes(project):
     """Project tags to READ for `project`: the project itself, plus the global user-layer. Collapses to
     just [project] when reading the global layer itself or when ENGRIM_NO_GLOBAL is set - so the feature
-    is fully opt-out and a store with no global records is indistinguishable from before."""
+    is fully opt-out and a store with no global records is indistinguishable from before.
+    Returns None for ALL_PROJECTS, which `_in_clause` turns into "no project filter"."""
+    if project == ALL_PROJECTS:
+        return None
     if project == GLOBAL_PROJECT or not _global_on():
         return [project]
     return [project, GLOBAL_PROJECT]
 
 
 def _in_clause(scopes, col):
-    """Build ('<col> IN (?,?)', [tags...]) to scope a read across the project + global layers."""
+    """Build ('<col> IN (?,?)', [tags...]) to scope a read across the project + global layers.
+    `scopes` None (ALL_PROJECTS) means every project: an always-true clause."""
+    if scopes is None:
+        return "1=1", []
     return f"{col} IN ({','.join('?' * len(scopes))})", list(scopes)
 
 
@@ -447,10 +457,11 @@ def summary_length_warning(summary):
             "Keep the headline short and move IDs, numbers and reasoning to -d/--detail.")
 
 
-def _row_line(r, detail: bool) -> str:
+def _row_line(r, detail: bool, show_project: bool = False) -> str:
     tags = ", ".join(json.loads(r["tags"] or "[]"))
     via = f" (via {_agent_display(r['origin_agent'])})" if ("origin_agent" in r.keys() and r["origin_agent"]) else ""
-    head = f"#{r['id']} [{r['type']}/{r['status']}]{via} {r['ts'][:16]}  {r['summary']}"
+    where = f" · {_project_label(r['project'])}" if show_project else ""
+    head = f"#{r['id']} [{r['type']}/{r['status']}{where}]{via} {r['ts'][:16]}  {r['summary']}"
     if tags:
         head += f"   ({tags})"
     if detail and r["detail"]:
@@ -547,10 +558,11 @@ def _log_search(conn, project, query, k):
     if not terms:
         return []
     like = " AND ".join(["LOWER(content) LIKE ?"] * len(terms))
+    pclause, pparams = ("1=1", []) if project == ALL_PROJECTS else ("project = ?", [project])
     rows = conn.execute(
-        "SELECT ts, role, content FROM log WHERE project = ? AND content IS NOT NULL AND content != '' "
-        "AND " + like + " ORDER BY ts DESC LIMIT ?",
-        (project, *[f"%{t}%" for t in terms], k)).fetchall()
+        "SELECT ts, project, role, content FROM log WHERE " + pclause + " AND content IS NOT NULL "
+        "AND content != '' AND " + like + " ORDER BY ts DESC LIMIT ?",
+        (*pparams, *[f"%{t}%" for t in terms], k)).fetchall()
     return rows
 
 
@@ -566,7 +578,11 @@ def _log_hit_line(row, query):
 
 
 def cmd_recall(conn, a) -> None:
-    project = _resolve_project(a.project)
+    every = getattr(a, "all", False)
+    if every and a.project not in (None, "auto"):
+        sys.exit("engrim recall: --all searches every project; drop -p/--project")
+    project = ALL_PROJECTS if every else _resolve_project(a.project)
+    shown = "all" if every else project
     tag = getattr(a, "tag", None)
     # Hybrid (bm25 + semantic) for a real free-text query - same fusion the minder uses, so a manual
     # `recall` understands meaning too. It degrades to pure lexical when semantic is off, so behavior
@@ -582,14 +598,14 @@ def cmd_recall(conn, a) -> None:
         print(json.dumps(clean, default=str))
         return
     if not rows and not getattr(a, "log", False):
-        print(f"(no memories for project={project}"
+        print(f"(no memories for project={shown}"
               + (f" matching {a.query!r}" if a.query else "") + ")")
         return
     if rows:
-        print(f"== {len(rows)} memr(s) · project={project}"
+        print(f"== {len(rows)} memr(s) · project={shown}"
               + (f" · q={a.query!r}" if a.query else "") + " ==")
         for r in rows:
-            print(_row_line(r, a.detail))
+            print(_row_line(r, a.detail, show_project=every))
     if getattr(a, "log", False):
         hits = _log_search(conn, project, a.query, a.k)
         print(f"\n== log · {len(hits)} turn(s)"
@@ -598,7 +614,8 @@ def cmd_recall(conn, a) -> None:
             print("  (nothing in the transcript log - it holds prose plus one line per "
                   "state-changing action)")
         for r in hits:
-            print(_log_hit_line(r, a.query))
+            line = _log_hit_line(r, a.query)
+            print(line + f"   ({_project_label(r['project'])})" if every else line)
 
 
 def cmd_list(conn, a) -> None:
@@ -803,7 +820,7 @@ def _cross_project_rows(conn, project, terms, prompt, n, exclude_ids):
     summary or tags) or, with an embedder, cosine >= _CAPTURED_SIM."""
     if n <= 0 or not terms:
         return []
-    scopes = set(_scopes(project))
+    scopes = set(_scopes(project) or [])
     rows = [r for r in conn.execute("SELECT * FROM memories WHERE status = 'active'").fetchall()
             if r["project"] not in scopes and r["id"] not in exclude_ids]
     if not rows:
@@ -4334,6 +4351,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--log", action="store_true",
                     help="also search the transcript log (prose + state-changing actions). Opt-in: "
                          "the log never auto-loads into context, but it's searchable on demand")
+    pr.add_argument("--all", "--all-projects", dest="all", action="store_true",
+                    help="search every project in one ranked list, each hit labelled with its "
+                         "project (not with -p)")
     pr.set_defaults(func=cmd_recall)
 
     pl = sub.add_parser("list")

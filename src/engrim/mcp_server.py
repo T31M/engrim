@@ -22,7 +22,7 @@ import sys
 
 from engrim import __version__
 from engrim.cli import (
-    TYPES, GLOBAL_PROJECT, ORIGIN_AGENTS, add_memory, find_duplicate, summary_length_warning,
+    TYPES, GLOBAL_PROJECT, ALL_PROJECTS, ORIGIN_AGENTS, add_memory, find_duplicate, summary_length_warning,
     _resolve_project,
     _minder_rows, _recall_rows, _boot_pack, _scopes, _in_clause,
     _capture_floor, _past_floor, _review_ack, _strip_engrim_echo, _decision_snippet, _looks_like_narration,
@@ -53,6 +53,10 @@ TOOLS = [
                         "description": "Optional filter by tag name (e.g. 'auth', 'database')."},
                 "include_stale": {"type": "boolean", "default": False,
                                   "description": "Include superseded or retired records alongside active records."},
+                "all_projects": {"type": "boolean", "default": False,
+                                 "description": ("Search every project's records in one ranked list; each record "
+                                                 "carries its 'project'. Use when the work's repo is unknown. "
+                                                 "Do not combine with 'project'.")},
             },
             "required": ["query"],
         },
@@ -178,7 +182,10 @@ TOOLS = [
 
 
 def _tool_recall(conn, args: dict) -> str:
-    project = _resolve_project(args.get("project", "auto"))
+    every = bool(args.get("all_projects", False))
+    if every and args.get("project") not in (None, "auto"):
+        raise ValueError("all_projects searches every project; leave 'project' unset")
+    project = ALL_PROJECTS if every else _resolve_project(args.get("project", "auto"))
     query = args.get("query") or ""
     k = max(0, int(args.get("k", 5)))
     type_ = args.get("type")
@@ -189,7 +196,7 @@ def _tool_recall(conn, args: dict) -> str:
     else:
         rows = _recall_rows(conn, project, query, k, type_, include_stale, tag=tag)
     recs = [{kk: vv for kk, vv in dict(r).items() if kk not in ("rank", "_vec")} for r in rows]
-    return json.dumps({"project": project, "count": len(recs), "records": recs},
+    return json.dumps({"project": "all" if every else project, "count": len(recs), "records": recs},
                       default=str, indent=2)
 
 

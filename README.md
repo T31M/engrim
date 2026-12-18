@@ -354,7 +354,7 @@ engrim serve --mcp
 | Command | Usage | Description |
 |---|---|---|
 | `engrim add` | `engrim add -t decision -s "..." [-d "why"] [--tags a,b] [--origin-agent antigravity] [--force]` | Insert memory record (types: `decision`, `fact`, `feedback`, `state`, `user`, `reference`). Skips the insert and prints `duplicate of #N` if an active record in the same project has the same summary (ignoring case/punctuation) or a near match (token Jaccard ≥ 0.9); `--force` adds anyway. |
-| `engrim recall` | `engrim recall -q "database" [--tag auth]` | Ranked hybrid recall for the project (`--tag` filters by tag; `--log` searches raw turns). |
+| `engrim recall` | `engrim recall -q "database" [--tag auth]` | Ranked hybrid recall for the project (`--tag` filters by tag; `--log` searches raw turns; `--all` searches every project, each hit labelled with its project). |
 | `engrim context` | `engrim context [-b 4000]` | Priority-ordered, budget-capped session-boot pack. |
 | `engrim doctor` | `engrim doctor [--fix] [--json]` | Comprehensive health & environment diagnostic across SQLite, semantic engine, and hooks (`--fix` auto-repairs paths). |
 | `engrim hook` | `engrim hook --agent agy --event boot` | Agent lifecycle hook runner for Claude Code, Antigravity, Codex, Copilot CLI, and OpenCode (`--agent opencode --event boot\|prompt\|stop`). |
